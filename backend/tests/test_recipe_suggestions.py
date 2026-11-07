@@ -1,6 +1,10 @@
 from collections.abc import Iterator
 from datetime import date
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Event, Thread
+from time import perf_counter, sleep
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select
@@ -8,12 +12,18 @@ from sqlalchemy.orm import Session
 
 from backend.app import main
 from backend.app.database import create_database_engine
-from backend.app.gemini_recipes import DEFAULT_GEMINI_MODEL, GeminiRecipeProvider
-from backend.app.models import Ingredient
+from backend.app import gemini_recipes
+from backend.app.gemini_recipes import (
+    DEFAULT_GEMINI_MODEL,
+    GEMINI_REQUEST_TIMEOUT_MS,
+    GeminiRecipeProvider,
+)
+from backend.app.models import CookingAttempt, Ingredient, NotebookRecipe
 from backend.app.recipe_suggestions import (
     RecipeAPIKeyMissing,
     RecipeModelOutput,
     RecipeProviderUnavailable,
+    RecipeProviderTimeout,
     RecipeQuotaExhausted,
     RecipeStockItem,
     RecipeSuggestionService,
@@ -231,6 +241,26 @@ def test_quota_exhaustion_is_actionable_without_retry(client: TestClient) -> Non
     assert len(provider.calls) == 1
 
 
+def test_provider_timeout_is_safe_single_attempt_and_does_not_persist(client: TestClient) -> None:
+    add_stock(client)
+    provider = StubRecipeProvider(RecipeProviderTimeout("private timeout diagnostic"))
+    set_provider(client, provider)
+
+    response = client.post("/api/suggestions", json={"servings": 2})
+
+    assert response.status_code == 504
+    assert response.json()["detail"] == {
+        "code": "recipe_provider_timeout",
+        "message": "Recipe suggestions took too long to generate. Please try again.",
+    }
+    assert "private timeout diagnostic" not in response.text
+    assert len(provider.calls) == 1
+    with Session(main.engine) as session:
+        assert session.scalar(select(func.count()).select_from(Ingredient)) == 4
+        assert session.scalar(select(func.count()).select_from(NotebookRecipe)) == 0
+        assert session.scalar(select(func.count()).select_from(CookingAttempt)) == 0
+
+
 def test_provider_uses_configured_model_and_disables_storage(monkeypatch) -> None:
     monkeypatch.setenv("GEMINI_MODEL", "gemini-test-model")
     monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-a-real-secret")
@@ -242,8 +272,9 @@ def test_provider_uses_configured_model_and_disables_storage(monkeypatch) -> Non
             return type("Response", (), {"output_text": valid_recipe()})()
 
     class Client:
-        def __init__(self, *, api_key: str) -> None:
+        def __init__(self, *, api_key: str, http_options) -> None:
             assert api_key == "test-key-not-a-real-secret"
+            captured["http_options"] = http_options
             self.interactions = Interactions()
 
     monkeypatch.setattr("backend.app.gemini_recipes.genai.Client", Client)
@@ -264,6 +295,71 @@ def test_provider_uses_configured_model_and_disables_storage(monkeypatch) -> Non
     assert captured["store"] is False
     assert captured["generation_config"] == {"thinking_level": "low", "max_output_tokens": 1200}
     assert captured["response_format"]["mime_type"] == "application/json"
+    assert captured["http_options"].timeout == GEMINI_REQUEST_TIMEOUT_MS == 30_000
+    assert captured["http_options"].retry_options.attempts == 1
+
+
+def test_unresponsive_provider_times_out_once_within_configured_deadline(monkeypatch) -> None:
+    timeout_ms = 100
+    monkeypatch.setattr(gemini_recipes, "GEMINI_REQUEST_TIMEOUT_MS", timeout_ms)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-a-real-secret")
+    request_received = Event()
+    request_count = 0
+    request_started_at = 0.0
+
+    class SlowProviderHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            nonlocal request_count, request_started_at
+            request_count += 1
+            request_started_at = perf_counter()
+            request_received.set()
+            sleep(0.5)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"output_text":"{}"}')
+
+        def log_message(self, _format: str, *_args: object) -> None:
+            return
+
+    class QuietThreadingHTTPServer(ThreadingHTTPServer):
+        def handle_error(self, _request, _client_address) -> None:
+            return
+
+    server = QuietThreadingHTTPServer(("127.0.0.1", 0), SlowProviderHandler)
+    server.daemon_threads = True
+    server_thread = Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+    real_client = gemini_recipes.genai.Client
+
+    def local_client(*, api_key: str, http_options):
+        local_options = http_options.model_copy(
+            update={"base_url": f"http://127.0.0.1:{server.server_port}"}
+        )
+        return real_client(api_key=api_key, http_options=local_options)
+
+    monkeypatch.setattr(gemini_recipes.genai, "Client", local_client)
+    provider = GeminiRecipeProvider()
+    stock = [
+        RecipeStockItem(
+            name="Spinach",
+            category="rotating",
+            quantity=500,
+            unit="g",
+            expiry_date=None,
+        )
+    ]
+
+    try:
+        with pytest.raises(RecipeProviderTimeout):
+            provider.generate(stock, 2)
+    finally:
+        server.shutdown()
+        server.server_close()
+        server_thread.join(timeout=1)
+
+    assert request_received.is_set()
+    assert request_count == 1
+    assert perf_counter() - request_started_at < timeout_ms / 1000 + 0.5
 
 
 def test_provider_defaults_to_current_free_tier_model(monkeypatch) -> None:

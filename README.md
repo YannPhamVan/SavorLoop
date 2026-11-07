@@ -114,7 +114,7 @@ Start the API from the repository root so `uv` loads those settings:
 uv run --env-file .env uvicorn backend.app.main:app --reload
 ```
 
-Provider calls use structured JSON output, do not enable tools or grounding, and set `store=False`. Gemini free-tier quotas are limited and may change. Google may use content submitted through the free tier to improve its products; send only data appropriate for that service. The app sends available ingredient names, quantities, units, and expiry dates to generate a recipe. The real-API smoke test below uses fabricated inventory only.
+Provider calls use structured JSON output, do not enable tools or grounding, and set `store=False`. Recipe generation has a 30-second provider-request timeout; if it expires, the app reports that the recipe took too long and allows another request. Gemini free-tier quotas are limited and may change; a quota limit can prevent generation regardless of this timeout. Google may use content submitted through the free tier to improve its products; send only data appropriate for that service. The app sends available ingredient names, quantities, units, and expiry dates to generate a recipe. The real-API smoke test below uses fabricated inventory only.
 
 The verification command above uses stub providers and never needs `.env` or a live API key. To run focused backend tests separately:
 

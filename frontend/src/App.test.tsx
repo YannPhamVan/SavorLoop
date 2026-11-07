@@ -115,6 +115,52 @@ describe("natural-language inventory update", () => {
 });
 
 describe("Cooking Notebook UI", () => {
+  it("ends loading on a provider timeout and allows a fresh suggestion request", async () => {
+    let finishTimedOutRequest: (response: Response) => void = () => undefined;
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === "/api/inventory" && method === "GET") return jsonResponse([]);
+      if (url === "/api/suggestions" && method === "POST") {
+        if (callsTo("/api/suggestions", "POST").length === 1) {
+          return await new Promise<Response>((resolve) => {
+            finishTimedOutRequest = resolve;
+          });
+        }
+        return jsonResponse(suggestion);
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    render(<App />);
+    await screen.findByText("A fresh start.");
+    fireEvent.click(screen.getByRole("button", { name: "Suggestions" }));
+    fireEvent.click(screen.getByRole("button", { name: /Suggest a recipe/ }));
+
+    expect(await screen.findByRole("status")).toBeTruthy();
+    finishTimedOutRequest({
+      ok: false,
+      json: async () => ({
+        detail: {
+          code: "recipe_provider_timeout",
+          message: "Recipe suggestions took too long to generate. Please try again.",
+        },
+      }),
+    } as Response);
+
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "Recipe suggestions took too long to generate. Please try again.",
+    );
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.getByRole("button", { name: /Suggest a recipe/ }).hasAttribute("disabled")).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: /Suggest a recipe/ }));
+
+    expect(await screen.findByRole("heading", { name: "Spinach rice bowl" })).toBeTruthy();
+    expect(callsTo("/api/suggestions", "POST")).toHaveLength(2);
+    expect(callsTo("/api/notebook", "POST")).toHaveLength(0);
+  });
+
   it("keeps a suggestion out of the notebook until confirmation and submits only selected liked adjustments", async () => {
     let savedNotebook: Array<{
       id: number;

@@ -172,6 +172,7 @@ async function readError(response: Response): Promise<string> {
     const body = await response.json();
     const detail = body.detail;
     if (typeof detail === "string") return detail;
+    if (detail && typeof detail.message === "string") return detail.message;
     if (Array.isArray(detail) && typeof detail[0]?.msg === "string") return detail[0].msg;
   } catch {
     return "The server returned an unexpected response.";

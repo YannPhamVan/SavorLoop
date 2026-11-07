@@ -41,6 +41,7 @@ from backend.app.recipe_suggestions import (
     RecipeAPIKeyMissing,
     RecipeInventoryUnavailable,
     RecipeProviderUnavailable,
+    RecipeProviderTimeout,
     RecipeQuotaExhausted,
     RecipeResponseInvalid,
     RecipeSuggestion,
@@ -301,6 +302,14 @@ def create_recipe_suggestion(
             status_code=429,
             detail="Gemini's free-tier quota is unavailable. Wait for its quota to reset or check your Google AI Studio limits.",
         ) from exc
+    except RecipeProviderTimeout:
+        raise HTTPException(
+            status_code=504,
+            detail={
+                "code": "recipe_provider_timeout",
+                "message": "Recipe suggestions took too long to generate. Please try again.",
+            },
+        ) from None
     except RecipeProviderUnavailable as exc:
         raise HTTPException(
             status_code=503,

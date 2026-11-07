@@ -1,18 +1,22 @@
 import json
 import os
 
+import httpx
 from google import genai
+from google.genai import types
 
 from backend.app.recipe_suggestions import (
     RecipeAPIKeyMissing,
     RecipeModelOutput,
     RecipeProviderUnavailable,
+    RecipeProviderTimeout,
     RecipeQuotaExhausted,
     RecipeFeedbackContext,
     RecipeStockItem,
 )
 
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+GEMINI_REQUEST_TIMEOUT_MS = 30_000
 
 
 class GeminiRecipeProvider:
@@ -63,7 +67,13 @@ class GeminiRecipeProvider:
 
         try:
             if self._client is None:
-                self._client = genai.Client(api_key=api_key)
+                self._client = genai.Client(
+                    api_key=api_key,
+                    http_options=types.HttpOptions(
+                        timeout=GEMINI_REQUEST_TIMEOUT_MS,
+                        retry_options=types.HttpRetryOptions(attempts=1),
+                    ),
+                )
             response = self._client.interactions.create(
                 model=self.model,
                 input=prompt,
@@ -77,6 +87,8 @@ class GeminiRecipeProvider:
             )
             return response.output_text
         except Exception as exc:
+            if isinstance(exc, httpx.TimeoutException) or type(exc).__name__ == "APITimeoutError":
+                raise RecipeProviderTimeout from None
             if getattr(exc, "status_code", None) == 429 or getattr(exc, "code", None) == 429:
                 raise RecipeQuotaExhausted from None
             raise RecipeProviderUnavailable from None

@@ -84,6 +84,10 @@ class RecipeQuotaExhausted(RuntimeError):
     pass
 
 
+class RecipeProviderTimeout(RuntimeError):
+    pass
+
+
 class RecipeProviderUnavailable(RuntimeError):
     pass
 
@@ -164,7 +168,12 @@ class RecipeSuggestionService:
                     raw_output = self.provider.generate(stock, servings, correction, feedback)
                 else:
                     raw_output = self.provider.generate(stock, servings, correction)
-            except (RecipeAPIKeyMissing, RecipeQuotaExhausted, RecipeProviderUnavailable):
+            except (
+                RecipeAPIKeyMissing,
+                RecipeQuotaExhausted,
+                RecipeProviderTimeout,
+                RecipeProviderUnavailable,
+            ):
                 raise
             except Exception:
                 raise RecipeProviderUnavailable from None
